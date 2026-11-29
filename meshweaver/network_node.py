@@ -2,6 +2,8 @@
 import asyncio
 import sys
 import itertools
+import json
+import uuid
 
 HOST = "127.0.0.1"
 PORT = 8888
@@ -13,22 +15,30 @@ TASK_TIMEOUT_SECONDS = 2
 task_queue = asyncio.PriorityQueue()
 task_counter = itertools.count()
 
+# Stores information about every task
+task_statuses = {}
+
+
+async def send_response(writer, response):
+    try:
+        writer.write((json.dumps(response) + "\n").encode())
+        await writer.drain()
+    except (ConnectionError, OSError):
+        print("[Node 1] Could not send response: client disconnected")
+
 
 async def process_task(message, attempt):
     payload = message.get("payload", "")
 
-    print(f"[Node 1] Processing: {payload} (Attempt {attempt})")
+    print(f"[Node 1] Processing {payload}, Attempt {attempt}")
 
-    # Simulate a task that takes too long
     if "Slow Task" in payload:
         await asyncio.sleep(5)
 
-    # Simulate a temporary error
     elif "Retry Task" in payload and attempt < 3:
         await asyncio.sleep(1)
         raise Exception("Temporary task error")
 
-    # Simulate a permanent error
     elif "Always Fail" in payload:
         await asyncio.sleep(1)
         raise Exception("Permanent task error")
@@ -36,40 +46,47 @@ async def process_task(message, attempt):
     else:
         await asyncio.sleep(1)
 
-    return {
-        "type": "TASK_COMPLETED",
-        "payload": f"{payload} completed successfully"
-    }
+    return f"{payload} completed successfully"
 
 
 async def task_worker(worker_id):
     print(f"[Worker {worker_id}] Worker started!")
 
     while True:
-        priority, order, message, writer, attempt = await task_queue.get()
+        priority, order, message, writer, attempt = (
+            await task_queue.get()
+        )
 
+        task_id = message["task_id"]
         payload = message.get("payload", "")
 
         try:
+            # Update status when worker starts
+            task_statuses[task_id]["status"] = "PROCESSING"
+            task_statuses[task_id]["attempts"] = attempt
+
             print(
                 f"[Worker {worker_id}] "
-                f"Picked up {payload} (Attempt {attempt})"
+                f"{task_id}: PROCESSING"
             )
 
-            response = await asyncio.wait_for(
+            result = await asyncio.wait_for(
                 process_task(message, attempt),
                 timeout=TASK_TIMEOUT_SECONDS
             )
 
-            print(f"[Worker {worker_id}] {payload} completed!")
+            task_statuses[task_id]["status"] = "COMPLETED"
+            task_statuses[task_id]["result"] = result
+            task_statuses[task_id]["error"] = None
+
+            print(f"[Worker {worker_id}] {task_id}: COMPLETED")
 
         except asyncio.TimeoutError:
-            print(
-                f"[Worker {worker_id}] {payload} timed out "
-                f"on attempt {attempt}"
-            )
+            print(f"[Worker {worker_id}] {task_id}: TIMEOUT")
 
             if attempt < MAX_ATTEMPTS:
+                task_statuses[task_id]["status"] = "PENDING"
+
                 await task_queue.put(
                     (
                         priority,
@@ -79,21 +96,19 @@ async def task_worker(worker_id):
                         attempt + 1
                     )
                 )
-                print(f"[Worker {worker_id}] Requeued timed-out task")
-                response = None
-            else:
-                response = {
-                    "type": "TASK_TIMEOUT",
-                    "payload": (
-                        f"{payload} timed out after "
-                        f"{MAX_ATTEMPTS} attempts"
-                    )
-                }
+
+                print(f"[Worker {worker_id}] Task requeued")
+                continue
+
+            task_statuses[task_id]["status"] = "TIMEOUT"
+            task_statuses[task_id]["error"] = "Task timed out"
 
         except Exception as error:
-            print(f"[Worker {worker_id}] Task failed: {error}")
+            print(f"[Worker {worker_id}] {task_id}: FAILED - {error}")
 
             if attempt < MAX_ATTEMPTS:
+                task_statuses[task_id]["status"] = "PENDING"
+
                 await task_queue.put(
                     (
                         priority,
@@ -103,35 +118,32 @@ async def task_worker(worker_id):
                         attempt + 1
                     )
                 )
+
                 print(f"[Worker {worker_id}] Task requeued")
-                response = None
-            else:
-                response = {
-                    "type": "TASK_FAILED",
-                    "payload": (
-                        f"{payload} failed after "
-                        f"{MAX_ATTEMPTS} attempts"
-                    )
-                }
+                continue
 
-        if response is not None:
-            try:
-                import json
-                writer.write(
-                    (json.dumps(response) + "\n").encode()
-                )
-                await writer.drain()
-            except (ConnectionError, OSError):
-                print("[Worker] Client disconnected before response")
+            task_statuses[task_id]["status"] = "FAILED"
+            task_statuses[task_id]["error"] = str(error)
 
-        task_queue.task_done()
+        finally:
+            task_queue.task_done()
+
+        # Send final result to client
+        await send_response(
+            writer,
+            {
+                "type": "TASK_RESULT",
+                "task_id": task_id,
+                "status": task_statuses[task_id]["status"],
+                "payload": task_statuses[task_id].get("result")
+                or task_statuses[task_id].get("error")
+            }
+        )
 
 
 async def handle_client(reader, writer):
-    import json
-
     address = writer.get_extra_info("peername")
-    print(f"[Node 1] Connected to {address}")
+    print(f"[Node 1] Client connected: {address}")
 
     try:
         while True:
@@ -144,16 +156,46 @@ async def handle_client(reader, writer):
             message_type = message.get("type")
 
             if message_type == "TASK":
+                task_id = message.get("task_id")
+
+                if not task_id:
+                    task_id = str(uuid.uuid4())
+
                 priority = message.get("priority", 3)
 
                 if not isinstance(priority, int) or not 1 <= priority <= 5:
-                    response = {
-                        "type": "ERROR",
-                        "payload": "Priority must be between 1 and 5"
-                    }
-                    writer.write((json.dumps(response) + "\n").encode())
-                    await writer.drain()
+                    await send_response(
+                        writer,
+                        {
+                            "type": "ERROR",
+                            "payload": "Priority must be between 1 and 5"
+                        }
+                    )
                     continue
+
+                if task_id in task_statuses:
+                    await send_response(
+                        writer,
+                        {
+                            "type": "ERROR",
+                            "payload": "Task ID already exists"
+                        }
+                    )
+                    continue
+
+                # Register new task
+                task_statuses[task_id] = {
+                    "task_id": task_id,
+                    "payload": message.get("payload", ""),
+                    "priority": priority,
+                    "status": "PENDING",
+                    "attempts": 0,
+                    "result": None,
+                    "error": None
+                }
+
+                print(f"[Node 1] New task: {task_id}")
+                print(f"[Node 1] Status: PENDING")
 
                 await task_queue.put(
                     (
@@ -165,18 +207,40 @@ async def handle_client(reader, writer):
                     )
                 )
 
-                print(
-                    f"[Node 1] Task received: "
-                    f"{message.get('payload')} (Priority {priority})"
+                await send_response(
+                    writer,
+                    {
+                        "type": "TASK_ACCEPTED",
+                        "task_id": task_id,
+                        "status": "PENDING"
+                    }
                 )
 
-            elif message_type == "PING":
-                response = {
-                    "type": "PONG",
-                    "payload": "Connection is active"
-                }
-                writer.write((json.dumps(response) + "\n").encode())
-                await writer.drain()
+            elif message_type == "GET_STATUS":
+                task_id = message.get("task_id")
+
+                task = task_statuses.get(task_id)
+
+                if task:
+                    await send_response(
+                        writer,
+                        {
+                            "type": "STATUS_RESPONSE",
+                            "task_id": task_id,
+                            "status": task["status"],
+                            "attempts": task["attempts"]
+                        }
+                    )
+                else:
+                    await send_response(
+                        writer,
+                        {
+                            "type": "STATUS_RESPONSE",
+                            "task_id": task_id,
+                            "status": "NOT_FOUND",
+                            "attempts": 0
+                        }
+                    )
 
     except (ConnectionError, OSError, json.JSONDecodeError) as error:
         print(f"[Node 1] Client communication error: {error}")
@@ -202,8 +266,8 @@ async def start_server():
     print("\n[Node 1] MeshWeaver server started!")
     print(f"[Node 1] Listening on {HOST}:{PORT}")
     print(f"[Node 1] Started {NUM_WORKERS} workers!")
-    print(f"[Node 1] Task timeout: {TASK_TIMEOUT_SECONDS} seconds")
-    print(f"[Node 1] Maximum attempts: {MAX_ATTEMPTS}\n")
+    print(f"[Node 1] Maximum attempts: {MAX_ATTEMPTS}")
+    print(f"[Node 1] Task timeout: {TASK_TIMEOUT_SECONDS} seconds\n")
 
     async with server:
         try:
@@ -211,12 +275,14 @@ async def start_server():
         finally:
             for worker in workers:
                 worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+
+            await asyncio.gather(
+                *workers,
+                return_exceptions=True
+            )
 
 
 async def start_client():
-    import json
-
     print("[Node 2] Connecting to Node 1...")
 
     reader, writer = await asyncio.open_connection(HOST, PORT)
@@ -230,9 +296,16 @@ async def start_client():
         ("Slow Task", 1)
     ]
 
+    task_ids = []
+
+    # Submit tasks
     for payload, priority in tasks:
+        task_id = str(uuid.uuid4())
+        task_ids.append(task_id)
+
         message = {
             "type": "TASK",
+            "task_id": task_id,
             "payload": payload,
             "priority": priority
         }
@@ -240,33 +313,61 @@ async def start_client():
         writer.write((json.dumps(message) + "\n").encode())
         await writer.drain()
 
-        print(f"[Node 2] Task sent: {payload} (Priority {priority})")
+        print(f"[Node 2] Task submitted: {payload}")
+        print(f"[Node 2] Task ID: {task_id}\n")
 
-    ping = {"type": "PING"}
-    writer.write((json.dumps(ping) + "\n").encode())
-    await writer.drain()
+    # Receive acceptance and final task responses
+    completed_count = 0
 
-    print("[Node 2] PING message sent!\n")
-
-    # Read the PONG response first
-    response = json.loads((await reader.readline()).decode())
-    print(f"[Node 2] Response received: {response['type']}")
-    print(response["payload"], "\n")
-
-    # Read one final response for each submitted task
-    for _ in tasks:
+    while completed_count < len(tasks):
         data = await reader.readline()
 
         if not data:
-            print("[Node 2] Connection closed unexpectedly")
+            print("[Node 2] Server disconnected")
             break
 
         response = json.loads(data.decode())
 
-        print(f"[Node 2] Response received: {response['type']}")
-        print(response["payload"], "\n")
+        if response["type"] == "TASK_ACCEPTED":
+            print(
+                f"[Node 2] Task accepted: "
+                f"{response['task_id']} - {response['status']}"
+            )
 
-    print("[Node 2] Communication completed!")
+        elif response["type"] == "TASK_RESULT":
+            print("\n[Node 2] Task result received!")
+            print(f"Task ID: {response['task_id']}")
+            print(f"Final Status: {response['status']}")
+            print(f"Message: {response['payload']}\n")
+
+            completed_count += 1
+
+    # Request the final status of every task
+    print("\n[Node 2] Checking task statuses...\n")
+
+    for task_id in task_ids:
+        request = {
+            "type": "GET_STATUS",
+            "task_id": task_id
+        }
+
+        writer.write((json.dumps(request) + "\n").encode())
+        await writer.drain()
+
+        data = await reader.readline()
+
+        if not data:
+            print("[Node 2] Server disconnected")
+            break
+
+        response = json.loads(data.decode())
+
+        print(f"Task ID: {response['task_id']}")
+        print(f"Status: {response['status']}")
+        print(f"Attempts: {response['attempts']}")
+        print("-" * 40)
+
+    print("\n[Node 2] Day 16 testing completed!")
 
     writer.close()
     await writer.wait_closed()
@@ -274,9 +375,14 @@ async def start_client():
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "server":
-        asyncio.run(start_server())
+        try:
+            asyncio.run(start_server())
+        except KeyboardInterrupt:
+            print("\n[Node 1] Server stopped.")
+
     elif len(sys.argv) > 1 and sys.argv[1] == "client":
         asyncio.run(start_client())
+
     else:
         print("Usage:")
         print("python -m meshweaver.network_node server")
