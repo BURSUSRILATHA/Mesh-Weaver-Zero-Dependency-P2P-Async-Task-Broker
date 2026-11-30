@@ -5,6 +5,8 @@ import itertools
 import json
 import uuid
 
+from .storage import load_tasks, save_tasks
+
 HOST = "127.0.0.1"
 PORT = 8888
 
@@ -15,8 +17,29 @@ TASK_TIMEOUT_SECONDS = 2
 task_queue = asyncio.PriorityQueue()
 task_counter = itertools.count()
 
-# Stores information about every task
-task_statuses = {}
+# Load previously saved task information
+task_statuses = load_tasks()
+
+
+def persist_task_statuses():
+    """Save all task records permanently."""
+    save_tasks(task_statuses)
+
+
+def recover_interrupted_tasks():
+    """Mark unfinished tasks from an earlier server session."""
+    recovered = 0
+
+    for task in task_statuses.values():
+        if task.get("status") in ("PENDING", "PROCESSING"):
+            task["status"] = "INTERRUPTED"
+            task["error"] = "Server restarted before task completion"
+            recovered += 1
+
+    persist_task_statuses()
+
+    print(f"[Node 1] Restored {len(task_statuses)} saved task records.")
+    print(f"[Node 1] Marked {recovered} unfinished tasks as INTERRUPTED.")
 
 
 async def send_response(writer, response):
@@ -53,9 +76,7 @@ async def task_worker(worker_id):
     print(f"[Worker {worker_id}] Worker started!")
 
     while True:
-        priority, order, message, writer, attempt = (
-            await task_queue.get()
-        )
+        priority, order, message, writer, attempt = await task_queue.get()
 
         task_id = message["task_id"]
         payload = message.get("payload", "")
@@ -68,6 +89,7 @@ async def task_worker(worker_id):
 
             task_statuses[task_id]["status"] = "PROCESSING"
             task_statuses[task_id]["attempts"] = attempt
+            persist_task_statuses()
 
             print(f"[Worker {worker_id}] {task_id}: PROCESSING")
 
@@ -80,6 +102,8 @@ async def task_worker(worker_id):
             task_statuses[task_id]["result"] = result
             task_statuses[task_id]["error"] = None
 
+            persist_task_statuses()
+
             print(f"[Worker {worker_id}] {task_id}: COMPLETED")
 
         except asyncio.TimeoutError:
@@ -87,6 +111,7 @@ async def task_worker(worker_id):
 
             if attempt < MAX_ATTEMPTS:
                 task_statuses[task_id]["status"] = "PENDING"
+                persist_task_statuses()
 
                 await task_queue.put((
                     priority,
@@ -101,12 +126,15 @@ async def task_worker(worker_id):
 
             task_statuses[task_id]["status"] = "TIMEOUT"
             task_statuses[task_id]["error"] = "Task timed out"
+            persist_task_statuses()
 
         except Exception as error:
             print(f"[Worker {worker_id}] {task_id}: FAILED - {error}")
 
             if attempt < MAX_ATTEMPTS:
                 task_statuses[task_id]["status"] = "PENDING"
+                task_statuses[task_id]["error"] = str(error)
+                persist_task_statuses()
 
                 await task_queue.put((
                     priority,
@@ -121,6 +149,7 @@ async def task_worker(worker_id):
 
             task_statuses[task_id]["status"] = "FAILED"
             task_statuses[task_id]["error"] = str(error)
+            persist_task_statuses()
 
         finally:
             task_queue.task_done()
@@ -179,6 +208,8 @@ async def handle_client(reader, writer):
                     "error": None
                 }
 
+                persist_task_statuses()
+
                 print(f"[Node 1] New task: {task_id}")
                 print("[Node 1] Status: PENDING")
 
@@ -211,6 +242,8 @@ async def handle_client(reader, writer):
                 elif task["status"] == "PENDING":
                     task["status"] = "CANCELLED"
                     task["error"] = "Task cancelled before processing"
+
+                    persist_task_statuses()
 
                     print(f"[Node 1] Task {task_id}: CANCELLED")
 
@@ -258,6 +291,9 @@ async def handle_client(reader, writer):
 
 
 async def start_server():
+    # Restore task history before starting workers
+    recover_interrupted_tasks()
+
     workers = [
         asyncio.create_task(task_worker(i))
         for i in range(1, NUM_WORKERS + 1)
@@ -274,7 +310,8 @@ async def start_server():
     print(f"[Node 1] Started {NUM_WORKERS} workers!")
     print(f"[Node 1] Maximum attempts: {MAX_ATTEMPTS}")
     print(f"[Node 1] Task timeout: {TASK_TIMEOUT_SECONDS} seconds")
-    print("[Node 1] Task cancellation enabled!\n")
+    print("[Node 1] Task cancellation enabled!")
+    print("[Node 1] Persistent task storage enabled!\n")
 
     async with server:
         try:
@@ -296,8 +333,6 @@ async def start_client():
 
     print("[Node 2] Connected successfully!\n")
 
-    # Three slow tasks occupy the three workers.
-    # The fourth task remains waiting in the queue.
     tasks = [
         ("Slow Task 1", 1),
         ("Slow Task 2", 1),
@@ -337,7 +372,6 @@ async def start_client():
     print("[Node 2] Cancellation request sent!")
     print(f"[Node 2] Task ID: {task_ids[3]}\n")
 
-    # Receive task acceptances, cancellation response and results
     result_count = 0
     cancellation_received = False
 
@@ -402,7 +436,7 @@ async def start_client():
         print(f"Attempts: {response['attempts']}")
         print("-" * 40)
 
-    print("\n[Node 2] Day 17 testing completed!")
+    print("\n[Node 2] Day 18 testing completed!")
 
     writer.close()
     await writer.wait_closed()
