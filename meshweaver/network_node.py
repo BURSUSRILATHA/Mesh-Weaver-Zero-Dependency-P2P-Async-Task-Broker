@@ -61,14 +61,15 @@ async def task_worker(worker_id):
         payload = message.get("payload", "")
 
         try:
-            # Update status when worker starts
+            # Skip tasks cancelled while waiting in the queue
+            if task_statuses[task_id]["status"] == "CANCELLED":
+                print(f"[Worker {worker_id}] {task_id}: CANCELLED - Skipped")
+                continue
+
             task_statuses[task_id]["status"] = "PROCESSING"
             task_statuses[task_id]["attempts"] = attempt
 
-            print(
-                f"[Worker {worker_id}] "
-                f"{task_id}: PROCESSING"
-            )
+            print(f"[Worker {worker_id}] {task_id}: PROCESSING")
 
             result = await asyncio.wait_for(
                 process_task(message, attempt),
@@ -87,15 +88,13 @@ async def task_worker(worker_id):
             if attempt < MAX_ATTEMPTS:
                 task_statuses[task_id]["status"] = "PENDING"
 
-                await task_queue.put(
-                    (
-                        priority,
-                        next(task_counter),
-                        message,
-                        writer,
-                        attempt + 1
-                    )
-                )
+                await task_queue.put((
+                    priority,
+                    next(task_counter),
+                    message,
+                    writer,
+                    attempt + 1
+                ))
 
                 print(f"[Worker {worker_id}] Task requeued")
                 continue
@@ -109,15 +108,13 @@ async def task_worker(worker_id):
             if attempt < MAX_ATTEMPTS:
                 task_statuses[task_id]["status"] = "PENDING"
 
-                await task_queue.put(
-                    (
-                        priority,
-                        next(task_counter),
-                        message,
-                        writer,
-                        attempt + 1
-                    )
-                )
+                await task_queue.put((
+                    priority,
+                    next(task_counter),
+                    message,
+                    writer,
+                    attempt + 1
+                ))
 
                 print(f"[Worker {worker_id}] Task requeued")
                 continue
@@ -129,16 +126,15 @@ async def task_worker(worker_id):
             task_queue.task_done()
 
         # Send final result to client
-        await send_response(
-            writer,
-            {
-                "type": "TASK_RESULT",
-                "task_id": task_id,
-                "status": task_statuses[task_id]["status"],
-                "payload": task_statuses[task_id].get("result")
+        await send_response(writer, {
+            "type": "TASK_RESULT",
+            "task_id": task_id,
+            "status": task_statuses[task_id]["status"],
+            "payload": (
+                task_statuses[task_id].get("result")
                 or task_statuses[task_id].get("error")
-            }
-        )
+            )
+        })
 
 
 async def handle_client(reader, writer):
@@ -156,34 +152,23 @@ async def handle_client(reader, writer):
             message_type = message.get("type")
 
             if message_type == "TASK":
-                task_id = message.get("task_id")
-
-                if not task_id:
-                    task_id = str(uuid.uuid4())
-
+                task_id = message.get("task_id") or str(uuid.uuid4())
                 priority = message.get("priority", 3)
 
                 if not isinstance(priority, int) or not 1 <= priority <= 5:
-                    await send_response(
-                        writer,
-                        {
-                            "type": "ERROR",
-                            "payload": "Priority must be between 1 and 5"
-                        }
-                    )
+                    await send_response(writer, {
+                        "type": "ERROR",
+                        "payload": "Priority must be between 1 and 5"
+                    })
                     continue
 
                 if task_id in task_statuses:
-                    await send_response(
-                        writer,
-                        {
-                            "type": "ERROR",
-                            "payload": "Task ID already exists"
-                        }
-                    )
+                    await send_response(writer, {
+                        "type": "ERROR",
+                        "payload": "Task ID already exists"
+                    })
                     continue
 
-                # Register new task
                 task_statuses[task_id] = {
                     "task_id": task_id,
                     "payload": message.get("payload", ""),
@@ -195,52 +180,73 @@ async def handle_client(reader, writer):
                 }
 
                 print(f"[Node 1] New task: {task_id}")
-                print(f"[Node 1] Status: PENDING")
+                print("[Node 1] Status: PENDING")
 
-                await task_queue.put(
-                    (
-                        priority,
-                        next(task_counter),
-                        message,
-                        writer,
-                        1
-                    )
-                )
-
-                await send_response(
+                await task_queue.put((
+                    priority,
+                    next(task_counter),
+                    message,
                     writer,
-                    {
-                        "type": "TASK_ACCEPTED",
+                    1
+                ))
+
+                await send_response(writer, {
+                    "type": "TASK_ACCEPTED",
+                    "task_id": task_id,
+                    "status": "PENDING"
+                })
+
+            elif message_type == "CANCEL_TASK":
+                task_id = message.get("task_id")
+                task = task_statuses.get(task_id)
+
+                if not task:
+                    await send_response(writer, {
+                        "type": "CANCEL_REJECTED",
                         "task_id": task_id,
-                        "status": "PENDING"
-                    }
-                )
+                        "status": "NOT_FOUND",
+                        "payload": "Task ID not found"
+                    })
+
+                elif task["status"] == "PENDING":
+                    task["status"] = "CANCELLED"
+                    task["error"] = "Task cancelled before processing"
+
+                    print(f"[Node 1] Task {task_id}: CANCELLED")
+
+                    await send_response(writer, {
+                        "type": "TASK_CANCELLED",
+                        "task_id": task_id,
+                        "status": "CANCELLED",
+                        "payload": "Task cancelled successfully"
+                    })
+
+                else:
+                    await send_response(writer, {
+                        "type": "CANCEL_REJECTED",
+                        "task_id": task_id,
+                        "status": task["status"],
+                        "payload": "Task is no longer waiting in the queue"
+                    })
 
             elif message_type == "GET_STATUS":
                 task_id = message.get("task_id")
-
                 task = task_statuses.get(task_id)
 
                 if task:
-                    await send_response(
-                        writer,
-                        {
-                            "type": "STATUS_RESPONSE",
-                            "task_id": task_id,
-                            "status": task["status"],
-                            "attempts": task["attempts"]
-                        }
-                    )
+                    await send_response(writer, {
+                        "type": "STATUS_RESPONSE",
+                        "task_id": task_id,
+                        "status": task["status"],
+                        "attempts": task["attempts"]
+                    })
                 else:
-                    await send_response(
-                        writer,
-                        {
-                            "type": "STATUS_RESPONSE",
-                            "task_id": task_id,
-                            "status": "NOT_FOUND",
-                            "attempts": 0
-                        }
-                    )
+                    await send_response(writer, {
+                        "type": "STATUS_RESPONSE",
+                        "task_id": task_id,
+                        "status": "NOT_FOUND",
+                        "attempts": 0
+                    })
 
     except (ConnectionError, OSError, json.JSONDecodeError) as error:
         print(f"[Node 1] Client communication error: {error}")
@@ -267,7 +273,8 @@ async def start_server():
     print(f"[Node 1] Listening on {HOST}:{PORT}")
     print(f"[Node 1] Started {NUM_WORKERS} workers!")
     print(f"[Node 1] Maximum attempts: {MAX_ATTEMPTS}")
-    print(f"[Node 1] Task timeout: {TASK_TIMEOUT_SECONDS} seconds\n")
+    print(f"[Node 1] Task timeout: {TASK_TIMEOUT_SECONDS} seconds")
+    print("[Node 1] Task cancellation enabled!\n")
 
     async with server:
         try:
@@ -289,11 +296,13 @@ async def start_client():
 
     print("[Node 2] Connected successfully!\n")
 
+    # Three slow tasks occupy the three workers.
+    # The fourth task remains waiting in the queue.
     tasks = [
-        ("Normal Task", 3),
-        ("Retry Task", 1),
-        ("Always Fail Task", 2),
-        ("Slow Task", 1)
+        ("Slow Task 1", 1),
+        ("Slow Task 2", 1),
+        ("Slow Task 3", 1),
+        ("Task To Cancel", 5)
     ]
 
     task_ids = []
@@ -316,10 +325,23 @@ async def start_client():
         print(f"[Node 2] Task submitted: {payload}")
         print(f"[Node 2] Task ID: {task_id}\n")
 
-    # Receive acceptance and final task responses
-    completed_count = 0
+    # Request cancellation of the fourth task
+    cancel_request = {
+        "type": "CANCEL_TASK",
+        "task_id": task_ids[3]
+    }
 
-    while completed_count < len(tasks):
+    writer.write((json.dumps(cancel_request) + "\n").encode())
+    await writer.drain()
+
+    print("[Node 2] Cancellation request sent!")
+    print(f"[Node 2] Task ID: {task_ids[3]}\n")
+
+    # Receive task acceptances, cancellation response and results
+    result_count = 0
+    cancellation_received = False
+
+    while result_count < 3 or not cancellation_received:
         data = await reader.readline()
 
         if not data:
@@ -327,23 +349,36 @@ async def start_client():
             break
 
         response = json.loads(data.decode())
+        response_type = response["type"]
 
-        if response["type"] == "TASK_ACCEPTED":
+        if response_type == "TASK_ACCEPTED":
             print(
                 f"[Node 2] Task accepted: "
                 f"{response['task_id']} - {response['status']}"
             )
 
-        elif response["type"] == "TASK_RESULT":
+        elif response_type == "TASK_CANCELLED":
+            cancellation_received = True
+            print("\n[Node 2] Cancellation successful!")
+            print(f"Task ID: {response['task_id']}")
+            print(f"Status: {response['status']}")
+            print(response["payload"])
+
+        elif response_type == "CANCEL_REJECTED":
+            cancellation_received = True
+            print("\n[Node 2] Cancellation rejected!")
+            print(f"Status: {response['status']}")
+            print(response["payload"])
+
+        elif response_type == "TASK_RESULT":
+            result_count += 1
             print("\n[Node 2] Task result received!")
             print(f"Task ID: {response['task_id']}")
             print(f"Final Status: {response['status']}")
             print(f"Message: {response['payload']}\n")
 
-            completed_count += 1
-
-    # Request the final status of every task
-    print("\n[Node 2] Checking task statuses...\n")
+    # Check final status of all tasks
+    print("\n[Node 2] Checking final task statuses...\n")
 
     for task_id in task_ids:
         request = {
@@ -367,7 +402,7 @@ async def start_client():
         print(f"Attempts: {response['attempts']}")
         print("-" * 40)
 
-    print("\n[Node 2] Day 16 testing completed!")
+    print("\n[Node 2] Day 17 testing completed!")
 
     writer.close()
     await writer.wait_closed()
