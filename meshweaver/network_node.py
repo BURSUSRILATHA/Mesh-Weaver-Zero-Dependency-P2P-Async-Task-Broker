@@ -42,6 +42,49 @@ def recover_interrupted_tasks():
     print(f"[Node 1] Marked {recovered} unfinished tasks as INTERRUPTED.")
 
 
+def get_task_statistics():
+    """Calculate statistics from all saved task records."""
+
+    statistics = {
+        "total": len(task_statuses),
+        "COMPLETED": 0,
+        "FAILED": 0,
+        "TIMEOUT": 0,
+        "CANCELLED": 0,
+        "PENDING": 0,
+        "PROCESSING": 0,
+        "INTERRUPTED": 0
+    }
+
+    for task in task_statuses.values():
+        status = task.get("status", "UNKNOWN")
+
+        if status in statistics:
+            statistics[status] += 1
+
+    return statistics
+
+
+def display_task_statistics(statistics):
+    """Display the task statistics report."""
+
+    print("\n")
+    print("=" * 50)
+    print("       MESHWEAVER TASK STATISTICS")
+    print("=" * 50)
+
+    print(f"Total Tasks       : {statistics['total']}")
+    print(f"Completed Tasks   : {statistics['COMPLETED']}")
+    print(f"Failed Tasks      : {statistics['FAILED']}")
+    print(f"Timeout Tasks     : {statistics['TIMEOUT']}")
+    print(f"Cancelled Tasks   : {statistics['CANCELLED']}")
+    print(f"Pending Tasks     : {statistics['PENDING']}")
+    print(f"Processing Tasks  : {statistics['PROCESSING']}")
+    print(f"Interrupted Tasks : {statistics['INTERRUPTED']}")
+
+    print("=" * 50)
+
+
 async def send_response(writer, response):
     try:
         writer.write((json.dumps(response) + "\n").encode())
@@ -281,6 +324,17 @@ async def handle_client(reader, writer):
                         "attempts": 0
                     })
 
+            # Day 19: Task statistics request
+            elif message_type == "GET_STATS":
+                statistics = get_task_statistics()
+
+                display_task_statistics(statistics)
+
+                await send_response(writer, {
+                    "type": "STATS_RESPONSE",
+                    "statistics": statistics
+                })
+
     except (ConnectionError, OSError, json.JSONDecodeError) as error:
         print(f"[Node 1] Client communication error: {error}")
 
@@ -311,7 +365,8 @@ async def start_server():
     print(f"[Node 1] Maximum attempts: {MAX_ATTEMPTS}")
     print(f"[Node 1] Task timeout: {TASK_TIMEOUT_SECONDS} seconds")
     print("[Node 1] Task cancellation enabled!")
-    print("[Node 1] Persistent task storage enabled!\n")
+    print("[Node 1] Persistent task storage enabled!")
+    print("[Node 1] Task statistics enabled!\n")
 
     async with server:
         try:
@@ -436,7 +491,24 @@ async def start_client():
         print(f"Attempts: {response['attempts']}")
         print("-" * 40)
 
-    print("\n[Node 2] Day 18 testing completed!")
+    # Day 19: Request task statistics
+    print("\n[Node 2] Requesting task statistics...\n")
+
+    writer.write(
+        (json.dumps({"type": "GET_STATS"}) + "\n").encode()
+    )
+    await writer.drain()
+
+    data = await reader.readline()
+
+    if data:
+        response = json.loads(data.decode())
+
+        if response["type"] == "STATS_RESPONSE":
+            print("[Node 2] Statistics received successfully!")
+            display_task_statistics(response["statistics"])
+
+    print("\n[Node 2] Day 19 testing completed!")
 
     writer.close()
     await writer.wait_closed()
