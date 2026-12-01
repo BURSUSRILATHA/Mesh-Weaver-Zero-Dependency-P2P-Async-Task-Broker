@@ -6,6 +6,7 @@ import json
 import uuid
 
 from .storage import load_tasks, save_tasks
+from .execution_logger import start_task_log, finish_task_log
 
 HOST = "127.0.0.1"
 PORT = 8888
@@ -130,6 +131,10 @@ async def task_worker(worker_id):
                 print(f"[Worker {worker_id}] {task_id}: CANCELLED - Skipped")
                 continue
 
+            # Day 20: Record start time only once, on the first attempt
+            if attempt == 1:
+                start_task_log(task_id, payload)
+
             task_statuses[task_id]["status"] = "PROCESSING"
             task_statuses[task_id]["attempts"] = attempt
             persist_task_statuses()
@@ -146,6 +151,9 @@ async def task_worker(worker_id):
             task_statuses[task_id]["error"] = None
 
             persist_task_statuses()
+
+            # Day 20: Record successful completion
+            finish_task_log(task_id, "COMPLETED")
 
             print(f"[Worker {worker_id}] {task_id}: COMPLETED")
 
@@ -171,6 +179,9 @@ async def task_worker(worker_id):
             task_statuses[task_id]["error"] = "Task timed out"
             persist_task_statuses()
 
+            # Day 20: Record final timeout
+            finish_task_log(task_id, "TIMEOUT")
+
         except Exception as error:
             print(f"[Worker {worker_id}] {task_id}: FAILED - {error}")
 
@@ -193,6 +204,9 @@ async def task_worker(worker_id):
             task_statuses[task_id]["status"] = "FAILED"
             task_statuses[task_id]["error"] = str(error)
             persist_task_statuses()
+
+            # Day 20: Record final failure
+            finish_task_log(task_id, "FAILED")
 
         finally:
             task_queue.task_done()
@@ -366,7 +380,8 @@ async def start_server():
     print(f"[Node 1] Task timeout: {TASK_TIMEOUT_SECONDS} seconds")
     print("[Node 1] Task cancellation enabled!")
     print("[Node 1] Persistent task storage enabled!")
-    print("[Node 1] Task statistics enabled!\n")
+    print("[Node 1] Task statistics enabled!")
+    print("[Node 1] Task execution logging enabled!\n")
 
     async with server:
         try:
@@ -508,7 +523,7 @@ async def start_client():
             print("[Node 2] Statistics received successfully!")
             display_task_statistics(response["statistics"])
 
-    print("\n[Node 2] Day 19 testing completed!")
+    print("\n[Node 2] Day 20 testing completed!")
 
     writer.close()
     await writer.wait_closed()
