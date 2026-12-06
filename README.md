@@ -171,9 +171,41 @@ The project uses Python's asynchronous programming features and TCP networking t
    - Generated a readable text report.
    - Saved the report as a TXT file.
 
-**Remaining Activities:**
-- Day 27: Upcoming
-- Day 28: Upcoming
+## Day 27: Advanced Task History Report Filtering
+
+### Tasks Completed
+- Created `history_report_filter.py`.
+- Implemented task history filtering by status.
+- Implemented filtering by task name.
+- Tested filtering using TIMEOUT status.
+- Tested filtering using Slow Task name.
+- Generated a filtered task history report.
+
+### Result
+Successfully filtered task history records and generated the filtered report.
+
+**Status: Day 27 Completed**
+
+---
+
+## Day 28: System Integration and Testing
+
+### Tasks Completed
+- Tested TCP client-server communication.
+- Verified three asynchronous workers.
+- Tested task submission and processing.
+- Verified retry and timeout handling.
+- Tested pending task cancellation.
+- Verified persistent task storage.
+- Tested execution history and statistics.
+- Tested task search and filtering.
+- Tested sorting by duration, task name, and status.
+- Verified CSV report export.
+
+### Result
+All tested features worked successfully during integration testing.
+
+**Status: Day 28 Completed**
 
 **Outcome:** Developed task history searching, filtering, sorting, CSV export, statistics, and text-report generation features.
 
